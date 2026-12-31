@@ -18,7 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.*
@@ -50,6 +50,7 @@ fun SwipeTask(data: Snapshot, store: Store, selected: Long?, consumed: () -> Uni
     var category by rememberSaveable { mutableStateOf<Long?>(null) }
     var panel by rememberSaveable { mutableStateOf<Sheet?>(null) }
     var editing by rememberSaveable { mutableStateOf<Long?>(null) }
+    var snoozeTarget by rememberSaveable { mutableStateOf<LongArray?>(null) }
     var group by rememberSaveable { mutableStateOf<Long?>(null) }
     var toast by remember { mutableStateOf<Message?>(null) }
     var notifications by remember { mutableStateOf(store.reminders.enabled()) }
@@ -97,8 +98,8 @@ fun SwipeTask(data: Snapshot, store: Store, selected: Long?, consumed: () -> Uni
             consumed()
         }
     }
-    LaunchedEffect(data.categories) {
-        if (data.categories.none { it.id == category }) category = null
+    LaunchedEffect(data.choices) {
+        if (data.choices.none { it.id == category }) category = null
     }
     LaunchedEffect(store) {
         for (event in store.messages) toast = event
@@ -110,50 +111,57 @@ fun SwipeTask(data: Snapshot, store: Store, selected: Long?, consumed: () -> Uni
     LaunchedEffect(foreground, data.tasks, now) {
         if (foreground) {
             val midnight = now.local().toLocalDate().plusDays(1).atStartOfDay().millis()
-            val next = data.tasks.asSequence().filter { it.status != DONE }.mapNotNull { it.due }
+            val next = data.tasks.asSequence().filter { it.status != DONE }.flatMap { t ->
+                sequenceOf(t.due) + t.loop?.pending.orEmpty().asSequence().map { it.at }
+            }.filterNotNull()
                 .filter { it > now }.minOrNull() ?: midnight
             delay((minOf(midnight, next) - System.currentTimeMillis() + 50L).coerceAtLeast(1L))
             now = System.currentTimeMillis()
         }
     }
     val today = now.local().toLocalDate()
-    val tasks = remember(data, view, category, today) { data.visible(view, category, today) }
+    val tasks = remember(data, view, category, now) { data.visible(view, category, today, now) }
     val timed = data.tasks.any { it.status != DONE && it.due != null && !it.alerted }
     val warning = when {
         !timed -> null
         !notifications -> "Notifications are off. Tap to enable reminders."
-        !exact -> "Reminders may arrive late. Tap to allow exact alarms."
+        !exact -> "Reminders paused. Tap to allow exact alarms."
         else -> null
     }
     Surface(Modifier.fillMaxSize(), color = paper, contentColor = ink) {
         Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
             Box(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
-                TaskList(tasks, data.categories, view, category, now,
+                TaskList(tasks, data.choices, view, category, now,
                     onFilter = { f, c -> view = f; category = c },
                     onGroups = { panel = Sheet.Groups }, onSettings = { panel = Sheet.Settings },
                     onEdit = { editing = it.id; panel = Sheet.Edit },
                     onToggle = { task ->
-                        write { if (task.status == DONE) reopen(task.id) else complete(task.id) }
+                        write { if (task.status == DONE) reopen(task.id) else complete(task.id, task.focus(now)) }
                     },
-                    onSnooze = { editing = it.id; panel = Sheet.Snooze }, warning = warning)
-                Button(
+                    onSnooze = { task ->
+                        editing = task.id
+                        snoozeTarget = task.focus(now)?.let { longArrayOf(it.original, it.at) }
+                        panel = Sheet.Snooze
+                    }, warning = warning,
+                    removeCompleted = { ids -> write { removeCompleted(ids) } })
+                if (view != View.Completed || tasks.isEmpty()) Button(
                     onClick = { editing = null; panel = Sheet.Edit },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 22.dp).heightIn(min = 56.dp),
-                    contentPadding = PaddingValues(horizontal = 27.dp, vertical = 14.dp), shape = CircleShape,
-                    elevation = ButtonDefaults.buttonElevation(4.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp).heightIn(min = compactHeight),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 9.dp), shape = shape,
+                    elevation = ButtonDefaults.buttonElevation(2.dp)
                 ) {
-                    Glyph(Symbol.Plus, 21.dp, paper)
+                    Glyph(Symbol.Plus, 19.dp, paper)
                     Spacer(Modifier.width(9.dp))
-                    Text("New task", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text("New task", fontSize = 15.sp, fontWeight = appWeight)
                 }
-                AnimatedVisibility(toast != null, Modifier.align(Alignment.BottomCenter).padding(bottom = 87.dp),
+                AnimatedVisibility(toast != null, Modifier.align(Alignment.BottomCenter).padding(bottom = 62.dp),
                     enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
                     toast?.let { event ->
-                        Snackbar(modifier = Modifier.padding(horizontal = 18.dp), containerColor = ink, contentColor = paper,
-                            shape = RoundedCornerShape(14.dp), action = {
+                        Snackbar(modifier = Modifier.padding(horizontal = 14.dp), containerColor = ink, contentColor = paper,
+                            shape = shape, action = {
                                 event.undo?.let { task ->
                                     TextButton(onClick = { write { undo(task) }; toast = null }) {
-                                        Text("Undo", color = paper, fontWeight = FontWeight.Bold)
+                                        Text("Undo", color = paper, fontWeight = appWeight)
                                     }
                                 }
                             }) { Text(event.text) }
@@ -166,54 +174,58 @@ fun SwipeTask(data: Snapshot, store: Store, selected: Long?, consumed: () -> Uni
     val active = panel ?: return
     val current = data.tasks.firstOrNull { it.id == editing }
     val close = { panel = null }
+    val contentDensity = LocalDensity.current
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = paper, contentColor = ink, dragHandle = null,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)) {
-        key(active, editing, group) {
-            Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
-                .padding(start = 21.dp, end = 21.dp, top = 10.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.align(Alignment.CenterHorizontally).size(38.dp, 4.dp).background(line, CircleShape))
-                when (active) {
-                    Sheet.Edit -> {
-                        if (editing != null && current == null) {
-                            SheetTitle("Task unavailable", close)
-                        } else TaskEditor(current, data, category, view, close,
-                            save = { draft ->
-                                write { saveTask(draft) }
-                                if (draft.due != null && draft.status != DONE) promptIfNeeded()
-                                if (draft.status != DONE) {
-                                    if (view == View.Completed || view == View.Today && draft.due?.local()?.toLocalDate() != today ||
-                                        view == View.Upcoming && (draft.due == null || draft.due.local().toLocalDate() <= today)) view = View.All
-                                    if (category != null) category = draft.category
-                                }
-                                close()
-                            }, delete = { id -> write { deleteTask(id) }; close() })
-                    }
-                    Sheet.Snooze -> if (current != null && current.status != DONE) {
-                        SnoozeSheet(current, data.prefs, close) { until ->
-                            write {
-                                snooze(current.id, until)
-                                messages.trySend(Message("Snoozed until ${until.dateText()} · ${until.clock()}"))
-                            }
-                            promptIfNeeded()
-                            close()
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)) {
+        CompositionLocalProvider(LocalDensity provides contentDensity) {
+            key(active, editing, group) {
+                Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    Box(Modifier.align(Alignment.CenterHorizontally).size(38.dp, 4.dp).background(line, CircleShape))
+                    when (active) {
+                        Sheet.Edit -> {
+                            if (editing != null && current == null) {
+                                SheetTitle("Task unavailable", close)
+                            } else TaskEditor(current, data, category, view, close,
+                                save = { draft ->
+                                    write { saveTask(draft) }
+                                    if (draft.due != null && draft.status != DONE) promptIfNeeded()
+                                    if (draft.status != DONE) {
+                                        if (view == View.Completed || view == View.Today && draft.due?.local()?.toLocalDate() != today ||
+                                            view == View.Upcoming && (draft.due == null || draft.due.local().toLocalDate() <= today)) view = View.All
+                                        if (category != null) category = draft.category ?: 0L
+                                    }
+                                    close()
+                                }, delete = { id -> write { deleteTask(id) }; close() })
                         }
-                    } else SheetTitle("Task unavailable", close)
-                    Sheet.Groups -> Groups(data, close) { id -> group = id; panel = Sheet.GroupEditor }
-                    Sheet.GroupEditor -> CategoryEditor(data, group, write) { panel = Sheet.Groups }
-                    Sheet.Settings -> SettingsSheet(data, write, notifications, exact, ::askNotifications,
-                        alarmAccess = {
-                            if (Build.VERSION.SDK_INT >= 31) {
-                                val uri = "package:${context.packageName}".toUri()
-                                try { context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, uri)) }
-                                catch (_: android.content.ActivityNotFoundException) {
-                                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
+                        Sheet.Snooze -> if (current != null && current.status != DONE) {
+                            SnoozeSheet(current, data.prefs, close) { until ->
+                                val target = snoozeTarget?.let { Occurrence(it[0], it[1]) }
+                                write {
+                                    snooze(current.id, until, target)
+                                    messages.trySend(Message("Snoozed until ${until.dateText()} · ${until.clock()}"))
                                 }
+                                promptIfNeeded()
+                                close()
                             }
-                        }, close = close, restored = {
-                            view = View.All; category = null; toast = null; close()
-                        })
+                        } else SheetTitle("Task unavailable", close)
+                        Sheet.Groups -> Groups(data, close) { id -> group = id; panel = Sheet.GroupEditor }
+                        Sheet.GroupEditor -> CategoryEditor(data, group, write) { panel = Sheet.Groups }
+                        Sheet.Settings -> SettingsSheet(data, write, notifications, exact, ::askNotifications,
+                            alarmAccess = {
+                                if (Build.VERSION.SDK_INT >= 31) {
+                                    val uri = "package:${context.packageName}".toUri()
+                                    try { context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, uri)) }
+                                    catch (_: android.content.ActivityNotFoundException) {
+                                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
+                                    }
+                                }
+                            }, manage = { panel = Sheet.Groups }, close = close, restored = {
+                                view = View.All; category = null; toast = null; close()
+                            })
+                    }
                 }
             }
         }
@@ -223,7 +235,7 @@ fun SwipeTask(data: Snapshot, store: Store, selected: Long?, consumed: () -> Uni
 @Composable
 fun SheetTitle(title: String, close: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), fontSize = 24.sp, letterSpacing = (-0.6).sp, fontWeight = FontWeight.Bold)
+        Text(title, Modifier.weight(1f), fontSize = 21.sp, lineHeight = 26.sp, letterSpacing = (-0.5).sp, fontWeight = appWeight)
         Tool(Symbol.X, "Close", click = close)
     }
 }

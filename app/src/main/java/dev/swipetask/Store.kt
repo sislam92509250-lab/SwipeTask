@@ -1,6 +1,7 @@
 package dev.swipetask
 
 import android.app.Application
+import android.content.Intent
 import androidx.room.Room
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -9,73 +10,121 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class SwipeApp : Application() {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val store by lazy {
-        val db = Room.databaseBuilder(this, LocalDatabase::class.java, "swipetask.db").build()
+        val db = Room.databaseBuilder(this, LocalDatabase::class.java, "swipetask.db")
+            .addMigrations(MIGRATION_1_2).build()
         Store(db, Reminders(this))
     }
 }
 
 data class Message(val text: String, val undo: Task? = null)
 
-class Store(private val db: LocalDatabase, val reminders: Reminders) {
+class Store(
+    private val db: LocalDatabase, val reminders: Reminders,
+    private val clock: () -> Long = System::currentTimeMillis
+) {
     val state = MutableStateFlow<Snapshot?>(null)
     val messages = Channel<Message>(Channel.BUFFERED)
     private val q = db.queries()
 
-    // UI and notification actions share this writer. Call it only on an IO thread.
+    // Serialize the UI, notification actions and OS broadcasts on an IO thread.
     @Synchronized
-    private fun change(
-        clear: Long? = null,
-        reset: Boolean = false,
-        block: Queries.() -> Unit = {}
-    ) {
+    private fun change(reset: Boolean = false, resetClock: Boolean = false,
+                       block: Queries.(Long) -> Unit = {}) {
+        val now = clock()
+        val oldTasks = if (reset) q.timedTasks() else emptyList()
         db.runInTransaction {
-            if (q.categories().isEmpty()) defaults.forEach { q.addCategory(it) }
-            q.block()
+            if (!q.seeded()) {
+                if (q.categories().isEmpty()) defaults.forEach { q.addCategory(it) }
+                q.save(listOf(Setting("categories_seeded", "1")))
+            }
+            q.block(now)
         }
-        if (reset) reminders.clearAll() else clear?.let(reminders::clear)
-        reminders.reconcile(q)
+        if (reset) {
+            oldTasks.forEach(reminders::clearTask)
+            reminders.clearAll()
+        }
+        reminders.reconcile(q, now, resetClock)
         state.value = q.snapshot()
     }
 
     fun refresh() = change()
 
-    fun saveTask(draft: Task) = change(clear = draft.id) {
+    fun saveTask(draft: Task) = change { now ->
         require(draft.title.isNotBlank())
-        if (draft.id == 0L) {
-            insert(draft)
-        } else {
-            val current = task(draft.id) ?: return@change
-            val changed = current.due != draft.due
-            update(draft.copy(
-                status = if (changed && current.status != DONE) PENDING else current.status,
-                alerted = current.alerted && !changed
-            ))
+        val old = if (draft.id == 0L) null else task(draft.id) ?: return@change
+        val loop = draft.loop
+        val saved = when {
+            loop != null && old?.loop?.slots?.toSet() == loop.slots.toSet() ->
+                draft.copy(due = old.due, loop = old.loop, status = PENDING, alerted = false)
+            loop != null -> {
+                val fresh = WeeklyLoop(loop.slots.sortedBy { it.code })
+                draft.copy(loop = fresh, due = fresh.next(now), status = PENDING, alerted = false)
+            }
+            old?.loop != null -> draft.copy(status = PENDING, alerted = false)
+            old != null -> {
+                val changed = old.due != draft.due
+                draft.copy(status = if (changed && old.status != DONE) PENDING else old.status,
+                    alerted = old.alerted && !changed)
+            }
+            else -> draft
+        }
+        if (old == null) insert(saved) else {
+            update(saved)
+            if (old.due != saved.due || old.loop != saved.loop) reminders.clearTask(old)
         }
     }
 
-    fun complete(id: Long) = change(clear = id) {
-        task(id)?.let { update(it.completed()) }
+    private fun Queries.act(task: Task, now: Long, until: Long?, target: Occurrence?) {
+        if (task.status == DONE) return
+        if (task.loop == null) {
+            if (target != null) return
+            update(if (until == null) task.completed() else task.snoozed(until))
+            if (until == null) reminders.clearTask(task) else reminders.clear(task.id)
+        } else {
+            val event = target ?: task.focus(now) ?: return
+            val updated = task.actOnLoop(event, now, until)
+            if (updated != task) {
+                update(updated)
+                reminders.clear(task.id, event)
+            }
+        }
     }
 
-    fun reopen(id: Long) = change {
-        task(id)?.let { update(it.reopened(System.currentTimeMillis())) }
+    fun complete(id: Long, target: Occurrence? = null) = change { now ->
+        task(id)?.let { act(it, now, null, target) }
     }
 
-    fun snooze(id: Long, until: Long) = change(clear = id) {
-        task(id)?.takeIf { it.status != DONE }?.let { update(it.snoozed(until)) }
+    fun reopen(id: Long) = change { now ->
+        task(id)?.takeIf { it.status == DONE }?.let { update(it.reopened(now)) }
+    }
+
+    fun snooze(id: Long, until: Long, target: Occurrence? = null) = change { now ->
+        task(id)?.let { act(it, now, until, target) }
     }
 
     fun deleteTask(id: Long) {
         var removed: Task? = null
-        change(clear = id) {
+        change {
             removed = task(id)
             delete(id)
+            removed?.let(reminders::clearTask)
         }
         removed?.let { messages.trySend(Message("Task deleted", it)) }
     }
 
+    fun removeCompleted(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        var count = 0
+        change {
+            // Limit SQL parameters and recheck the status in the same transaction.
+            for (batch in ids.chunked(500)) count += deleteCompleted(batch)
+        }
+        messages.trySend(Message(if (count == 1) "1 completed task deleted" else "$count completed tasks deleted"))
+    }
+
     fun undo(t: Task) = change {
-        val category = categories().firstOrNull { it.id == t.category }?.id ?: INBOX
+        val ids = categories().map { it.id }
+        val category = if (t.category == null || t.category in ids) t.category else INBOX.takeIf { it in ids }
         if (task(t.id) == null) insert(t.copy(category = category))
     }
 
@@ -85,8 +134,8 @@ class Store(private val db: LocalDatabase, val reminders: Reminders) {
     }
 
     fun deleteCategory(id: Long) = change {
-        require(id > 4)
-        moveToInbox(id)
+        if (id != INBOX && categories().any { it.id == INBOX }) moveToInbox(id)
+        // If Inbox is absent or being removed the foreign key assigns NULL.
         removeCategory(id)
     }
 
@@ -100,20 +149,28 @@ class Store(private val db: LocalDatabase, val reminders: Reminders) {
         save(data.prefs.rows())
     }
 
+    @Synchronized
     fun receive(action: String?, args: List<String>) {
         if (action != COMPLETE && action != SNOOZE) {
-            refresh()
+            if (action != "dev.swipetask.DUE") reminders.invalidate()
+            change(resetClock = action == Intent.ACTION_TIME_CHANGED)
             return
         }
         val id = args.getOrNull(0)?.toLongOrNull() ?: return
-        change {
+        val at = args.getOrNull(1)?.toLongOrNull() ?: return
+        change { now ->
             val t = task(id) ?: return@change
-            if (t.status == DONE || t.due == null || args.getOrNull(1) != t.due.toString() ||
-                args.getOrNull(2) != t.created.toString() || !t.alerted) return@change
+            if (t.status == DONE || args.getOrNull(2) != t.created.toString()) return@change
+            val event = if (t.loop == null) {
+                if (args.size != 3 || !t.alerted || t.due != at) return@change
+                null
+            } else {
+                val original = args.getOrNull(3)?.toLongOrNull() ?: return@change
+                t.loop.pending.singleOrNull { it.alerted && it.original == original && it.at == at }
+                    ?: return@change
+            }
             val minutes = t.snooze ?: preferences().minutes
-            update(if (action == COMPLETE) t.completed()
-                else t.snoozed(System.currentTimeMillis() + minutes * 60_000L))
-            reminders.clear(id)
+            act(t, now, if (action == COMPLETE) null else now + minutes * 60_000L, event)
         }
     }
 }

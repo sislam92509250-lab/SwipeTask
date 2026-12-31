@@ -11,17 +11,18 @@ object Backup {
     private const val LAST_DATE = 253402300799999L
 
     fun encode(data: Snapshot): ByteArray {
-        val root = JSONObject().put("format", "SwipeTask").put("version", 1)
+        val root = JSONObject().put("format", "SwipeTask").put("version", 2)
         val groups = JSONArray()
         for (c in data.categories) {
             groups.put(JSONObject().put("id", c.id).put("name", c.name).put("color_hex", c.color))
         }
         val tasks = JSONArray()
         for (t in data.tasks) {
-            tasks.put(JSONObject().put("id", t.id).put("category_id", t.category)
+            tasks.put(JSONObject().put("id", t.id).put("category_id", t.category ?: JSONObject.NULL)
                 .put("title", t.title).put("note", t.note)
                 .put("due_at", t.due ?: JSONObject.NULL).put("snooze_min", t.snooze ?: JSONObject.NULL)
-                .put("status", t.status).put("created_at", t.created).put("alerted", t.alerted))
+                .put("status", t.status).put("created_at", t.created).put("alerted", t.alerted)
+                .put("loop", t.loop?.let { LoopJson.json(it) } ?: JSONObject.NULL))
         }
         root.put("categories", groups).put("tasks", tasks)
             .put("settings", JSONObject().put("theme_mode", data.prefs.theme.name)
@@ -48,7 +49,8 @@ object Backup {
             buffer.write(bytes, 0, count)
         }
         val root = JSONObject(buffer.toString("UTF-8"))
-        require(root.get("format") == "SwipeTask" && root.get("version") == 1)
+        val version = root.get("version") as Int
+        require(root.get("format") == "SwipeTask" && version in 1..2)
         val settings = root.getJSONObject("settings")
         val prefs = Prefs(
             settings.number("default_snooze_min", 1L..1440L).toInt(),
@@ -64,23 +66,32 @@ object Backup {
             Category(c.number("id", 1L..MAX_ID), name, color)
         }
         val ids = categories.map { it.id }.toSet()
-        require(ids.size == categories.size && defaults.all { it.id in ids })
+        require(ids.size == categories.size && (version == 2 || defaults.all { it.id in ids }))
         require(categories.map { it.name.lowercase() }.toSet().size == categories.size)
         val rows = root.getJSONArray("tasks")
         val tasks = List(rows.length()) { i ->
             val t = rows.getJSONObject(i)
-            val category = t.number("category_id", 1L..MAX_ID)
+            val category = if (version == 1) t.number("category_id", 1L..MAX_ID)
+                           else t.nullable("category_id", 1L..MAX_ID)
             val title = t.get("title") as String
             val note = t.get("note") as String
             val status = t.get("status") as String
             val due = t.nullable("due_at", 0L..LAST_DATE)
             val alerted = t.get("alerted") as Boolean
-            require(category in ids && title.isNotBlank() && title.length <= 160 && note.length <= 2000)
+            require((category == null || category in ids) && title.isNotBlank() && title.length <= 160 && note.length <= 2000)
             require(status in setOf(PENDING, SNOOZED, DONE))
             require(due != null || (!alerted && status != SNOOZED))
+            val loop = if (version == 1 || t.get("loop") === JSONObject.NULL) null
+                       else LoopJson.parse(t.getJSONObject("loop"))
+            if (loop != null) {
+                require(status == PENDING && !alerted && due != null)
+                require(loop.pending.none { it.original == due })
+                val zone = runCatching { java.time.ZoneId.of(loop.zone) }.getOrNull()
+                if (zone != null) require(loop.next(due - 1, zone) == due)
+            }
             Task(t.number("id", 1L..MAX_ID), category, title, note, due,
                 t.nullable("snooze_min", 1L..525600L)?.toInt(), status,
-                t.number("created_at", 0L..LAST_DATE), alerted)
+                t.number("created_at", 0L..LAST_DATE), alerted, loop)
         }
         require(tasks.map { it.id }.toSet().size == tasks.size)
         return Snapshot(categories.sortedBy { it.id }, tasks, prefs)

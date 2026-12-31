@@ -11,11 +11,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.core.view.WindowCompat
 
@@ -24,7 +25,10 @@ val paper @Composable get() = MaterialTheme.colorScheme.surface
 val subtle @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
 val line @Composable get() = MaterialTheme.colorScheme.outlineVariant
 val wash @Composable get() = MaterialTheme.colorScheme.surfaceVariant
-val shape = RoundedCornerShape(18.dp)
+val shape = RoundedCornerShape(13.dp)
+val chipShape = RoundedCornerShape(11.dp)
+val compactHeight = 46.dp
+val chipHeight = 34.dp
 fun Category.tint() = Color(color.toColorInt())
 
 @Composable
@@ -48,7 +52,16 @@ fun SwipeTheme(theme: Theme, window: Window, content: @Composable () -> Unit) {
             isAppearanceLightNavigationBars = !dark
         }
     }
-    MaterialTheme(colorScheme = palette, content = content)
+    val context = LocalContext.current.applicationContext
+    val text = remember(context) { TextSettings(context) }
+    val density = LocalDensity.current
+    val scaled = remember(density, text.size) {
+        Density(density.density, density.fontScale * text.size.scale)
+    }
+    val typography = remember(text.thickness) { appTypography(text.thickness.weight) }
+    CompositionLocalProvider(LocalTextSettings provides text, LocalDensity provides scaled) {
+        MaterialTheme(colorScheme = palette, typography = typography, content = content)
+    }
 }
 
 enum class Symbol { Mark, Settings, Groups, Plus, Check, Clock, Alarm, Arrow, X, Calendar, Edit, Bin, Right }
@@ -137,18 +150,18 @@ fun Dot(c: Category, size: Dp = 8.dp) {
 fun Pill(label: String, active: Boolean = false, dot: Category? = null, click: () -> Unit) {
     val bg = if (active) ink else paper
     Row(
-        Modifier.heightIn(min = 38.dp).clip(CircleShape).background(bg)
-            .border(1.dp, if (active) ink else line, CircleShape)
+        Modifier.heightIn(min = chipHeight).clip(chipShape).background(bg)
+            .border(1.dp, if (active) ink else line, chipShape)
             .semantics { selected = active }.clickable(onClick = click)
-            .padding(horizontal = 15.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         dot?.let { Dot(it) }
-        Text(label, color = if (active) paper else ink, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+        Text(label, color = if (active) paper else ink, fontWeight = appWeight, fontSize = 13.sp, lineHeight = 17.sp)
     }
 }
 
 @Composable
 fun Caption(text: String, color: Color = subtle) {
-    Text(text.uppercase(), color = color, fontSize = 11.sp, letterSpacing = 1.4.sp, fontWeight = FontWeight.Bold)
+    Text(text.uppercase(), color = color, fontSize = 11.sp, lineHeight = 15.sp, letterSpacing = 1.sp, fontWeight = appWeight)
 }

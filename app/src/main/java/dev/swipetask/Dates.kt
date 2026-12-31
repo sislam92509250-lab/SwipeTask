@@ -22,21 +22,22 @@ fun Long.dateText(today: LocalDate = LocalDate.now()): String {
 
 enum class View(val title: String) { All("All"), Today("Today"), Upcoming("Upcoming"), Completed("Completed") }
 
-fun Snapshot.visible(view: View, category: Long?, today: LocalDate): List<Task> {
+fun Snapshot.visible(view: View, category: Long?, today: LocalDate, now: Long = System.currentTimeMillis()): List<Task> {
     val matching = tasks.filter { t ->
-        val day = t.due?.local()?.toLocalDate()
-        (category == null || category == t.category) && when (view) {
+        val day = t.displayDue(now)?.local()?.toLocalDate()
+        (category == null || category == (t.category ?: 0L)) && when (view) {
             View.Completed -> t.status == DONE
             View.Today -> t.status != DONE && day == today
             View.Upcoming -> t.status != DONE && day != null && day > today
             View.All -> t.status != DONE
         }
     }
-    return if (view == View.Completed) matching else matching.sortedBy { it.due ?: Long.MAX_VALUE }
+    return if (view == View.Completed) matching else matching.sortedBy { it.displayDue(now) ?: Long.MAX_VALUE }
 }
 
 fun Task.section(now: Long): String {
     val today = now.local().toLocalDate()
+    val due = displayDue(now)
     return when {
         status == DONE -> "Completed"
         due == null -> "No date"

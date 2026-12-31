@@ -68,26 +68,27 @@ class StorageTest {
         assertEquals(original, data)
     }
 
-    @Test fun singleAlarmRebuiltOnBootAndCancelledOnCompletion() {
+    @Test fun oneAlarmPerTaskRebuiltOnBootAndCancelledOnCompletion() {
         val start = now
         store.saveTask(Task(title = "Later", due = start + 300000))
         store.saveTask(Task(title = "First", due = start + 60000))
-        assertEquals(start + 60000, alarms.scheduledAlarms.single().triggerAtMs)
-        assertEquals(0L, alarms.scheduledAlarms.single().windowLengthMs)
-        store.reminders.schedule(null)
+        val times = listOf(start + 60000, start + 300000)
+        assertEquals(times, alarms.scheduledAlarms.map { it.triggerAtMs }.sorted())
+        assertTrue(alarms.scheduledAlarms.all { it.windowLengthMs == 0L })
+        data.tasks.forEach { store.reminders.schedule(it.id, null) }
         assertTrue(alarms.scheduledAlarms.isEmpty())
         store.receive(Intent.ACTION_BOOT_COMPLETED, emptyList())
-        assertEquals(start + 60000, alarms.scheduledAlarms.single().triggerAtMs)
+        assertEquals(times, alarms.scheduledAlarms.map { it.triggerAtMs }.sorted())
         store.complete(data.tasks.first { it.title == "First" }.id)
         assertEquals(start + 300000, alarms.scheduledAlarms.single().triggerAtMs)
         store.deleteTask(data.tasks.first { it.title == "Later" }.id)
         assertTrue(alarms.scheduledAlarms.isEmpty())
     }
 
-    @Test fun deniedAlarmAccessFallsBackToInexact() {
+    @Test fun deniedAlarmAccessPausesUntilGranted() {
         ShadowAlarmManager.setCanScheduleExactAlarms(false)
         store.saveTask(Task(title = "Call home", due = now + 500000))
-        assertNotEquals(0L, alarms.scheduledAlarms.single().windowLengthMs)
+        assertTrue(alarms.scheduledAlarms.isEmpty())
         ShadowAlarmManager.setCanScheduleExactAlarms(true)
         store.receive(AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED, emptyList())
         assertEquals(0L, alarms.scheduledAlarms.single().windowLengthMs)
@@ -153,5 +154,38 @@ class StorageTest {
                 assertEquals(defaults, restored.categories)
             } finally { second.close() }
         } finally { app.deleteDatabase(name) }
+    }
+
+    @Test fun deletingBuiltInsPreservesLoopsCompletedTasksAndBackups() {
+        store.saveTask(Task(title = "Read", category = 3, loop = WeeklyLoop(listOf(Slot(6,9,15)))))
+        store.saveTask(Task(title = "Old", category = 3, status = DONE))
+        val deadline = alarms.scheduledAlarms.single().triggerAtMs
+        store.deleteCategory(3)
+        assertTrue(data.tasks.all { it.category == INBOX })
+        store.saveCategory(data.categories.first().copy(name = "General"))
+        data.categories.forEach { store.deleteCategory(it.id) }
+        store.refresh()
+        assertTrue(data.categories.isEmpty())
+        assertEquals(2, data.tasks.size)
+        assertTrue(data.tasks.all { it.category == null })
+        assertEquals(1, data.tasks.count { it.status == DONE })
+        val snapshot = data
+        store.restore(Backup.decode(Backup.encode(snapshot).inputStream()))
+        assertEquals(snapshot, data)
+        assertEquals(deadline, alarms.scheduledAlarms.single().triggerAtMs)
+        assertEquals(listOf(uncategorized), data.choices)
+    }
+
+    @Test fun bulkDeletionChecksStatusAgainAndHandlesLargeLists() {
+        val active = Task(2001, title = "Open")
+        val loop = Task(2002, title = "Loop", loop = WeeklyLoop(listOf(Slot(6,9,0))))
+        val completed = (1L..1001L).map { Task(it, title = "Finished $it", status = DONE) }
+        store.restore(Snapshot(defaults, completed + active + loop, Prefs()))
+        val selected = data.tasks.map { it.id }.toSet()
+        val alarm = alarms.scheduledAlarms.single().triggerAtMs
+        store.reopen(12L)
+        store.removeCompleted(selected)
+        assertEquals(setOf(12L,2001L,2002L), data.tasks.map { it.id }.toSet())
+        assertEquals(alarm, alarms.scheduledAlarms.single().triggerAtMs)
     }
 }

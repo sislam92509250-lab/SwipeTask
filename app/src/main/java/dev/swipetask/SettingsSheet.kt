@@ -15,18 +15,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 
 @Composable
 fun Groups(data: Snapshot, close: () -> Unit, edit: (Long?) -> Unit) {
-    SheetTitle("Categories", close)
+    SheetTitle("Manage categories", close)
     data.categories.forEach { c ->
-        Row(Modifier.fillMaxWidth().clip(shape).clickable { edit(c.id) }.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Dot(c, 13.dp)
-            Text(c.name, Modifier.weight(1f), fontWeight = FontWeight.Medium)
+        Row(Modifier.fillMaxWidth().clip(shape).clickable { edit(c.id) }.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Dot(c, 10.dp)
+            Text(c.name, Modifier.weight(1f), fontWeight = appWeight)
             Text(data.tasks.count { it.category == c.id && it.status != DONE }.toString(), color = subtle)
             Glyph(Symbol.Edit, 18.dp, subtle)
         }
@@ -41,14 +40,14 @@ fun CategoryEditor(data: Snapshot, id: Long?, write: Write, close: () -> Unit) {
     val colors = listOf("#637FE6","#8273E8","#D665A2","#ED6464","#EE895D","#DFAC37","#21AE8C","#9095A1")
     var color by rememberSaveable { mutableStateOf(current?.color ?: colors.first()) }
     var confirm by rememberSaveable { mutableStateOf(false) }
-    val duplicate = data.categories.any { it.id != id && it.name.equals(name.trim(), ignoreCase = true) }
+    val duplicate = uncategorized.name.equals(name.trim(), ignoreCase = true) || data.categories.any { it.id != id && it.name.equals(name.trim(), ignoreCase = true) }
     SheetTitle(if (id == null) "New category" else "Edit category", close)
     Field(name, "Category name", 32) { name = it }
     if (duplicate) Text("That name is already in use.", color = MaterialTheme.colorScheme.error)
     Caption("Dot color")
     Options {
         colors.forEach { choice ->
-            Box(Modifier.size(38.dp).clip(CircleShape).background(Color(choice.toColorInt()))
+            Box(Modifier.size(33.dp).clip(CircleShape).background(Color(choice.toColorInt()))
                 .semantics { contentDescription = "Color $choice"; selected = choice == color }
                 .clickable { color = choice }, Alignment.Center) {
                 if (color == choice) Glyph(Symbol.Check,20.dp,Color.White)
@@ -59,11 +58,12 @@ fun CategoryEditor(data: Snapshot, id: Long?, write: Write, close: () -> Unit) {
         write { saveCategory(Category(id ?: 0L, name.trim(), color)) }
         close()
     }
-    if (id != null && id > 4) {
+    if (id != null) {
         TextButton(onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) {
             Text("Delete category", color = MaterialTheme.colorScheme.error)
         }
-        if (confirm) Confirm("Delete category?", "Its tasks will move to ${data.categories.first().name}.",
+        val fallback = data.categories.find { it.id == INBOX && it.id != id }?.name ?: uncategorized.name
+        if (confirm) Confirm("Delete category?", "All its tasks will move to $fallback.",
             "Delete", { confirm = false }) {
             write { deleteCategory(id) }
             close()
@@ -72,7 +72,7 @@ fun CategoryEditor(data: Snapshot, id: Long?, write: Write, close: () -> Unit) {
 }
 
 @Composable
-private fun Confirm(title: String, text: String, action: String, cancel: () -> Unit, ok: () -> Unit) {
+fun Confirm(title: String, text: String, action: String, cancel: () -> Unit, ok: () -> Unit) {
     AlertDialog(onDismissRequest = cancel, containerColor = paper, title = { Text(title) },
         text = { Text(text) }, confirmButton = {
             TextButton(onClick = ok) { Text(action, color = MaterialTheme.colorScheme.error) }
@@ -81,7 +81,7 @@ private fun Confirm(title: String, text: String, action: String, cancel: () -> U
 
 @Composable
 fun SettingsSheet(data: Snapshot, write: Write, notifications: Boolean, exact: Boolean,
-                  allow: () -> Unit, alarmAccess: () -> Unit, close: () -> Unit, restored: () -> Unit) {
+                  allow: () -> Unit, alarmAccess: () -> Unit, manage: () -> Unit, close: () -> Unit, restored: () -> Unit) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
     var minutes by rememberSaveable(data.prefs.minutes) { mutableStateOf(data.prefs.minutes.toString()) }
@@ -118,9 +118,29 @@ fun SettingsSheet(data: Snapshot, write: Write, notifications: Boolean, exact: B
             }
         }
     }
+    val text = LocalTextSettings.current
+    Caption("Font size")
+    Options {
+        TextSize.entries.forEach { size ->
+            Pill(size.name, size == text.size) { text.choose(size) }
+        }
+    }
+    Caption("Font weight")
+    Options {
+        Thickness.entries.forEach { weight ->
+            Pill(weight.name, weight == text.thickness) { text.choose(weight) }
+        }
+    }
+    Row(Modifier.fillMaxWidth().clip(shape).background(wash).clickable(onClick = manage)
+        .heightIn(min = compactHeight).padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+        Glyph(Symbol.Groups, 18.dp)
+        Text("Manage categories", Modifier.weight(1f), fontSize = 14.sp)
+        Glyph(Symbol.Right, 16.dp)
+    }
     Caption("Reminders")
     Permission("Notifications", notifications, "Allow", allow)
-    Permission("Alarm timing", exact, "Allow exact", alarmAccess, if (exact) "Exact" else "Approximate")
+    Permission("Alarm timing", exact, "Allow exact", alarmAccess, if (exact) "Exact" else "Paused")
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Field(minutes, "Default snooze (minutes)", 4, Modifier.weight(1f), numeric = true) { minutes = it }
         val n = minutes.toIntOrNull() ?: 0
@@ -131,8 +151,8 @@ fun SettingsSheet(data: Snapshot, write: Write, notifications: Boolean, exact: B
         Text("Use 1 to 1440 minutes.", color = MaterialTheme.colorScheme.error)
     HorizontalDivider(color = line)
     Caption("Local backup")
-    Text("The JSON file contains your tasks, notes, categories and settings in plain text. Keep it private.",
-        color = subtle, fontSize = 14.sp, lineHeight = 20.sp)
+    Text("Backups include tasks and notes in plain text. Keep them private.",
+        color = subtle, fontSize = 13.sp, lineHeight = 17.sp)
     Options {
         Pill("Export JSON") { export.launch("SwipeTask-${java.time.LocalDate.now()}.json") }
         Pill("Import JSON") { import.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
@@ -155,8 +175,8 @@ fun SettingsSheet(data: Snapshot, write: Write, notifications: Boolean, exact: B
 @Composable
 private fun Permission(name: String, enabled: Boolean, label: String, click: () -> Unit,
                        detail: String = if (enabled) "On" else "Off") {
-    Row(Modifier.fillMaxWidth().heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(name, Modifier.weight(1f), fontWeight = FontWeight.Medium, fontSize = 15.sp)
+    Row(Modifier.fillMaxWidth().heightIn(min = 28.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1f), fontWeight = appWeight, fontSize = 14.sp)
         Text(detail, color = subtle, fontSize = 13.sp)
         if (!enabled) TextButton(onClick = click) { Text(label) }
     }
